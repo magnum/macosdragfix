@@ -33,10 +33,17 @@ There is no automated test suite. Verification is manual (see below).
   the Accessibility permission.
 - Coordinates: `CGEvent.location` and `AXPosition`/`AXSize` share an origin at
   the top-left of the main display. The Y axis stays as-is.
-- mouseDown is always delivered: a click must reach the app. Only
-  leftMouseDragged is consumed, and only while a move is actually in progress.
-- `threshold` (4 px): "moving" starts only after real movement, so a plain click
-  moves nothing.
+- Native first. Every event reaches the app, so it may start its own window
+  drag. After `takeoverPx` (12 px) of travel and a 150 ms grace period, the
+  tool checks the window's CG bounds: if the window moved, the native drag works
+  and the tool stays out for that gesture. Only an unmoved window is taken over.
+  Never move a window through AX while its native drag is live: WindowServer
+  cancels the drag ("client initiated window drag trait excluded, cancelling
+  drag") and the window snaps back on release.
+- The tap callback does no AX work. mouseDown only reads the window under the
+  pointer (CGWindowList) and queues the AX eligibility checks on `axQueue`.
+- mouseDown is always delivered. leftMouseDragged is consumed only in takeover.
+  On mouseUp the final position is applied and stale moves are dropped.
 - A down is ignored when the hit element or one of its parents (up to the
   window) has an interactive role (`interactiveRoles`: AXButton, AXTextField,
   AXTab, ...), so a label inside a button, tab, or field stays with the app.
@@ -53,8 +60,10 @@ There is no automated test suite. Verification is manual (see below).
 
 ## Parameters
 
-CLI `--xoffset/-x`, `--yoffset/-y`, `--band/-b`, `--mod/-m`; environment
-fallback `MACOSDRAGFIX_{XOFFSET,YOFFSET,BAND,MOD}`. CLI wins over the
+CLI `--xoffset/-x`, `--yoffset/-y`, `--band/-b`, `--mod/-m`, `--takeover/-t`,
+`--debug/-d`; environment fallback
+`MACOSDRAGFIX_{XOFFSET,YOFFSET,BAND,MOD,TAKEOVER,DEBUG}`.
+`MACOSDRAGFIX_FORCE_TAKEOVER=1` skips the native check (testing only). CLI wins over the
 environment. An empty `--mod` means no modifier is required.
 
 ## Manual check after a change
@@ -62,8 +71,10 @@ environment. An empty `--mod` means no modifier is required.
 1. Rebuild. A rebuild changes the cdhash: Accessibility may need to be granted
    again (TCC binds the permission to the unsigned binary's identity).
 2. Launch from a terminal and check the status line on stderr for the parameters.
-3. Drag test on an Electron app (Claude, Cursor) and a native app (Safari):
-   both must move when dragging the top band.
+3. Run with `--debug` and drag an Electron app and a native app. Where native
+   drag works the log must say `native`; where it is broken, `takeover`.
+   `log show --predicate 'process == "WindowServer"'` must show no
+   "trait excluded" lines.
 4. Regression test: a click on a button or tab in the top band must still work
    (the tool steps aside).
 5. To inspect WindowServer behavior:
