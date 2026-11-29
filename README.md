@@ -51,10 +51,15 @@ References: Apple Developer Forums thread 834488; Chromium issue 564169077.
 
 ## How it works
 
-An event tap (`CGEventTap`) watches the mouse. When you press and drag inside a
-window's title band, `macosdragfix` updates the window position through the
-Accessibility API (`AXPosition`). That path skips the broken gesture, so the
-window moves even where native drag is stuck. A plain click is passed through
+An event tap (`CGEventTap`) watches the mouse. Every press reaches the app, so
+the normal drag gets the first try. After 12 px of travel the tool checks
+whether the window moved. If it did, native drag works and the tool stays out.
+If it did not, the tool moves the window through the Accessibility API
+(`AXPosition`), which skips the broken gesture.
+
+Moving a window through AX while its native drag is running makes WindowServer
+cancel that drag (`client initiated window drag trait excluded, cancelling
+drag`), and the window snaps back on release. Native first avoids that. A plain click is passed through
 to the app. Over buttons, tabs, and text fields the tool stays out of the way.
 
 In Chrome the top band is the tab bar. Each tab, the new-tab button, and the
@@ -71,9 +76,12 @@ that moves the window grows and shrinks with the number of tabs.
 | `--yoffset N` | `-y`  | 8       | px to keep clear from the top edge          |
 | `--band N`    | `-b`  | 34      | height of the title band from the top edge  |
 | `--mod M`     | `-m`  | none    | require a modifier, for example `ctrl+cmd`  |
+| `--takeover N`| `-t`  | 12      | px of travel before checking native drag    |
+| `--debug`     | `-d`  | off     | log one line per gesture to stderr          |
 
 Environment fallback: `MACOSDRAGFIX_XOFFSET`, `MACOSDRAGFIX_YOFFSET`,
-`MACOSDRAGFIX_BAND`, `MACOSDRAGFIX_MOD`.
+`MACOSDRAGFIX_BAND`, `MACOSDRAGFIX_MOD`, `MACOSDRAGFIX_TAKEOVER`,
+`MACOSDRAGFIX_DEBUG=1`.
 
 ### Active drag zone
 
@@ -96,12 +104,12 @@ is not exposed as a text field.
 
 ### Tuning
 
-- It acts on the top band of every window. On native apps it still moves the
-  window through AX, and drag events are consumed only while the window is moving.
+- It only takes over when the window did not move on its own, so apps whose
+  drag works are left alone.
 - Electron apps expose a sparse AX tree, so control detection is imperfect.
   Raise `band` when the draggable content starts lower.
-- A 4 px threshold: a plain click always reaches the app. Only a real drag moves
-  the window.
+- A plain click always reaches the app. Only a drag whose native move failed is
+  taken over.
 
 ## Start at login
 
