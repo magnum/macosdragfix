@@ -277,14 +277,18 @@ func isChrome(_ id: (name: String, bundle: String)) -> Bool {
 // Real tab and button frames in the title band. The tab strip group itself is
 // wider than a tab, so the empty gap after the last tab stays draggable and
 // follows how many tabs are open. Chrome nests the radios several groups deep.
-func chromeOccupied(_ window: AXUIElement, _ origin: CGPoint, _ size: CGSize, _ bandH: CGFloat) -> [CGRect] {
-  AXUIElementSetMessagingTimeout(window, 0.4)
+// Returns nil when the time budget runs out: the caller then declines the drag
+// rather than risk hijacking a tab the scan never saw.
+func chromeOccupied(_ window: AXUIElement, _ origin: CGPoint, _ size: CGSize, _ bandH: CGFloat) -> [CGRect]? {
+  AXUIElementSetMessagingTimeout(window, 0.15)
+  let deadline = Date().addingTimeInterval(0.3)
   var rects: [CGRect] = []
   var queue: [(AXUIElement, Int)] = [(window, 0)]
   var qi = 0
   var seen = 0
   let maxW = min(380, max(120, size.width * 0.7))
   while qi < queue.count && seen < 200 && rects.count < 64 {
+    if Date() > deadline { return nil }
     let (e, depth) = queue[qi]
     qi += 1
     seen += 1
@@ -308,9 +312,14 @@ func chromeOccupied(_ window: AXUIElement, _ origin: CGPoint, _ size: CGSize, _ 
   }
   return rects
 }
+let sysWide: AXUIElement = {
+  let e = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(e, 0.25)   // a stuck app must not stall the hit test
+  return e
+}()
 func hit(_ p: CGPoint) -> AXUIElement? {
   var e: AXUIElement?
-  if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &e) == .success { return e }
+  if AXUIElementCopyElementAtPosition(sysWide, Float(p.x), Float(p.y), &e) == .success { return e }
   return nil
 }
 func climbToWindow(_ start: AXUIElement) -> AXUIElement? {
@@ -414,7 +423,10 @@ func evaluate(_ id: UInt64, _ loc: CGPoint, _ cgOrigin: CGPoint) {
   let relX = loc.x - wp.x, relY = loc.y - wp.y
   guard relY >= yo && relY <= bd && relX >= xo && relX <= ws.width - xo else { return done(.no, "outside band") }
   if rule?.exclude.contains(where: { $0.contains(CGPoint(x: relX, y: relY), ws) }) == true { return done(.no, "excluded") }
-  if isChrome(id2), chromeOccupied(w, wp, ws, bd).contains(where: { $0.contains(loc) }) { return done(.no, "chrome tab") }
+  if isChrome(id2) {
+    guard let occ = chromeOccupied(w, wp, ws, bd) else { return done(.no, "chrome scan timed out") }
+    if occ.contains(where: { $0.contains(loc) }) { return done(.no, "chrome tab") }
+  }
   AXUIElementSetMessagingTimeout(w, 1)   // don't let a stuck app hold the mover for the default 6s
   done(.yes(w, wp), "")
 }
@@ -538,7 +550,16 @@ if CommandLine.arguments.contains("--dump-config") {
 if !AXIsProcessTrusted() {
   _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
   FileHandle.standardError.write("macosdragfix: waiting for Accessibility for this binary. Remove the old entry with −, then enable the new one. Toggling the existing switch does not update it.\n".data(using: .utf8)!)
-  while !AXIsProcessTrusted() { sleep(1) }
+  var waited = 0
+  while !AXIsProcessTrusted() {
+    sleep(1); waited += 1
+    if waited == 10 {
+      // Some processes never see a grant made while they run. Under launchd
+      // (KeepAlive) exiting restarts us, and the new process sees the grant.
+      FileHandle.standardError.write("macosdragfix: Accessibility not visible after 10s; exiting so launchd restarts us\n".data(using: .utf8)!)
+      exit(0)
+    }
+  }
 }
 guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
         options: .defaultTap, eventsOfInterest: mask, callback: cb, userInfo: nil) else {
@@ -547,6 +568,15 @@ guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEve
 tapPort = tap
 CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0), .commonModes)
 CGEvent.tapEnable(tap: tap, enable: true)
+// Watchdog: the disabled-tap notification can be missed; revive a disabled tap.
+let watchdog = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 2, 2, 0, 0) { _ in
+  if !CGEvent.tapIsEnabled(tap: tap) {
+    CGEvent.tapEnable(tap: tap, enable: true)
+    phase = .idle; gAx = nil
+    FileHandle.standardError.write("macosdragfix: re-enabled a disabled event tap\n".data(using: .utf8)!)
+  }
+}
+CFRunLoopAddTimer(CFRunLoopGetCurrent(), watchdog, .commonModes)
 let modNote = modStr.isEmpty ? "none" : modStr
 FileHandle.standardError.write("macosdragfix active — xoffset=\(Int(xoffset)) yoffset=\(Int(yoffset)) band=\(Int(band)) mod=\(modNote) takeover=\(Int(takeoverPx))\(forceTakeover ? " FORCE_TAKEOVER" : "")\(debug ? " debug" : "") apps=\(appRules.count) config=\(configPath)\n".data(using: .utf8)!)
 CFRunLoopRun()
