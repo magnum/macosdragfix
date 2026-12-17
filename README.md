@@ -9,14 +9,27 @@ Run the commands below from this directory.
 
 ## Build
 
+    ./build.sh
+
+or by hand:
+
     swiftc -O -o macosdragfix macosdragfix.swift \
       -framework ApplicationServices -framework CoreGraphics
     codesign --force --sign - --identifier it.m6i.macosdragfix macosdragfix
 
-Needs the Swift toolchain (`xcode-select --install`). After a rebuild, macOS
-treats the binary as new: in System Settings > Privacy & Security > Accessibility,
-remove the old `macosdragfix` row with the minus button and enable the new one.
-Toggling the existing switch keeps the previous binary.
+Needs the Swift toolchain (`xcode-select --install`).
+
+`build.sh` signs with an "Apple Development" identity from your keychain when
+there is one, and falls back to an ad-hoc signature otherwise (`SIGN_ID`
+overrides the choice). With a real identity, macOS recognizes rebuilds as the
+same program and the Accessibility grant survives. `INSTALL_DIR=~/bin ./build.sh`
+also copies the binary there and restarts a loaded LaunchAgent.
+
+After an ad-hoc rebuild, macOS treats the binary as new: in System Settings >
+Privacy & Security > Accessibility, remove the old `macosdragfix` row with the
+minus button and enable the new one. Toggling the existing switch keeps the
+previous binary. A process that is already waiting for the grant does not always
+notice it: restart it after granting.
 
 ## Run
 
@@ -51,11 +64,26 @@ References: Apple Developer Forums thread 834488; Chromium issue 564169077.
 
 ## How it works
 
-An event tap (`CGEventTap`) watches the mouse. When you press and drag inside a
-window's title band, `macosdragfix` updates the window position through the
-Accessibility API (`AXPosition`). That path skips the broken gesture, so the
-window moves even where native drag is stuck. A plain click is passed through
-to the app. Over buttons, tabs, and text fields the tool stays out of the way.
+An event tap (`CGEventTap`) watches the left mouse button. When you press and
+drag inside a window's title band, `macosdragfix` updates the window position
+through the Accessibility API (`AXPosition`). That path skips the broken
+gesture, so the window moves even where native drag is stuck. A plain click is
+passed through to the app. Over buttons, tabs, and text fields the tool stays
+out of the way.
+
+The mouse-down is passed on at once; whether it starts a move is decided on a
+background queue, so a slow or hung app never stalls the pointer. The decision
+first asks the WindowServer which window is under the pointer and whether the
+click is in its title band. Only then is the app itself queried through
+Accessibility, so clicks elsewhere do not wake up the (costly) accessibility
+mode of Chromium and Electron apps. Invisible overlay windows above the normal
+window layer (the Dock and the WindowServer keep full-screen ones) are skipped,
+and the move only starts when the element under the pointer belongs to the
+same process as the window.
+
+Apple's own apps (bundle id `com.apple.*`) have working native title bars and
+are left alone unless `--all-apps` is given or the app has an entry in
+`~/.macosdragfix.yml`.
 
 In Chrome the top band is the tab bar. Each tab, the new-tab button, and the
 traffic lights are read from the live accessibility frames, so the empty gap
@@ -63,7 +91,7 @@ that moves the window grows and shrinks with the number of tabs.
 
 ## Options
 
-    macosdragfix [--xoffset N] [--yoffset N] [--band N] [--mod ctrl+cmd]
+    macosdragfix [--xoffset N] [--yoffset N] [--band N] [--mod ctrl+cmd] [--all-apps] [--debug]
 
 | option        | short | default | meaning                                     |
 |---------------|-------|---------|---------------------------------------------|
@@ -71,9 +99,11 @@ that moves the window grows and shrinks with the number of tabs.
 | `--yoffset N` | `-y`  | 8       | px to keep clear from the top edge          |
 | `--band N`    | `-b`  | 34      | height of the title band from the top edge  |
 | `--mod M`     | `-m`  | none    | require a modifier, for example `ctrl+cmd`  |
+| `--all-apps`  |       | off     | also act on Apple's own apps                |
+| `--debug`     |       | off     | log every decision to stderr                |
 
 Environment fallback: `MACOSDRAGFIX_XOFFSET`, `MACOSDRAGFIX_YOFFSET`,
-`MACOSDRAGFIX_BAND`, `MACOSDRAGFIX_MOD`.
+`MACOSDRAGFIX_BAND`, `MACOSDRAGFIX_MOD`, `MACOSDRAGFIX_DEBUG=1`.
 
 ### Active drag zone
 
@@ -87,7 +117,8 @@ Relative to the window's top-left corner:
 `~/.macosdragfix.yml` is created on first launch. The app name is a top-level
 key. An exclusion is a rectangle in window points; a click there is left to the
 app. `right` and `bottom` measure from the opposite edges. `band`, `xoffset`,
-and `yoffset` override the globals for that app. Edits apply on the next click.
+and `yoffset` override the globals for that app. `ignore: true` leaves the app
+completely alone. Edits apply on the next click.
 
 Buttons, text fields, and tabs that Accessibility exposes are left to the app
 even when they are not listed. Chrome tabs are measured from the live tab
@@ -96,8 +127,11 @@ is not exposed as a text field.
 
 ### Tuning
 
-- It acts on the top band of every window. On native apps it still moves the
-  window through AX, and drag events are consumed only while the window is moving.
+- It acts on the top band of every window except Apple's own apps (see
+  `--all-apps`). Drag events are consumed only while the window is moving.
+- When a window does not move, run with `--debug` and look at the log: it names
+  the window under the pointer, the element Accessibility reports there, and
+  why the click was left to the app.
 - Electron apps expose a sparse AX tree, so control detection is imperfect.
   Raise `band` when the draggable content starts lower.
 - A 4 px threshold: a plain click always reaches the app. Only a real drag moves
